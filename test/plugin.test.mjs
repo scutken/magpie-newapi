@@ -304,3 +304,201 @@ describe("account model", () => {
     assert.ok(Array.isArray(empty.auth.methods) && empty.auth.methods.length)
   })
 })
+
+describe("prompt_cache_key injection", () => {
+  const defaults = _internal.cacheKeyConfigOf()
+
+  it("T1: injects prompt_cache_key on /v1/chat/completions and /v1/responses", () => {
+    const raw = JSON.stringify({ model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "hi" }] })
+    const outChat = _internal.injectPromptCacheKey(
+      "https://aihub.example.com/v1/chat/completions",
+      "POST",
+      { "x-magpie-session": "gwk_abc123", "x-magpie-caller-agent": "hermes" },
+      raw,
+      defaults,
+    )
+    assert.deepEqual(JSON.parse(outChat), {
+      model: "deepseek-v4.1-flash",
+      messages: [{ role: "user", content: "hi" }],
+      prompt_cache_key: "gwk_abc123",
+    })
+
+    const outResp = _internal.injectPromptCacheKey(
+      "https://aihub.example.com/v1/responses",
+      "POST",
+      { "x-magpie-session": "gwk_resp1" },
+      JSON.stringify({ model: "gpt-4o", input: "hi" }),
+      defaults,
+    )
+    assert.equal(JSON.parse(outResp).prompt_cache_key, "gwk_resp1")
+  })
+
+  it("T2: preserves existing prompt_cache_key unless overwrite is true", () => {
+    const raw = JSON.stringify({ model: "deepseek-v4.1-flash", prompt_cache_key: "client-own-key" })
+    assert.equal(
+      _internal.injectPromptCacheKey("https://x/v1/chat/completions", "POST", { "x-magpie-session": "gwk_new" }, raw, defaults),
+      null,
+    )
+    const forced = _internal.injectPromptCacheKey(
+      "https://x/v1/chat/completions",
+      "POST",
+      { "x-magpie-session": "gwk_new" },
+      raw,
+      _internal.cacheKeyConfigOf({ promptCacheKey: { overwrite: true } }),
+    )
+    assert.equal(JSON.parse(forced).prompt_cache_key, "gwk_new")
+  })
+
+  it("T3: skips when X-Magpie-Session is missing or empty", () => {
+    const raw = JSON.stringify({ model: "deepseek-v4.1-flash", messages: [] })
+    assert.equal(_internal.injectPromptCacheKey("https://x/v1/chat/completions", "POST", {}, raw, defaults), null)
+    assert.equal(
+      _internal.injectPromptCacheKey("https://x/v1/chat/completions", "POST", { "x-magpie-session": "   " }, raw, defaults),
+      null,
+    )
+  })
+
+  it("T4: skips non-OpenAI endpoints (/v1/messages, /v1/embeddings, GET /v1/models)", () => {
+    const raw = JSON.stringify({ model: "claude-3-5-sonnet", messages: [] })
+    const h = { "x-magpie-session": "gwk_abc" }
+    assert.equal(_internal.injectPromptCacheKey("https://x/v1/messages", "POST", h, raw, defaults), null)
+    assert.equal(_internal.injectPromptCacheKey("https://x/v1/embeddings", "POST", h, raw, defaults), null)
+    assert.equal(_internal.injectPromptCacheKey("https://x/v1/chat/completions", "GET", h, raw, defaults), null)
+  })
+
+  it("T5 & T6: respects agents, models, denyModels, field, and skipSubagents filters", () => {
+    const raw = JSON.stringify({ model: "deepseek-v4.1-flash", messages: [] })
+    const cfg = _internal.cacheKeyConfigOf({
+      promptCacheKey: {
+        agents: ["hermes"],
+        models: ["deepseek-*"],
+        denyModels: ["deepseek-blocked*"],
+        field: "user",
+        skipSubagents: true,
+      },
+    })
+    assert.equal(
+      _internal.injectPromptCacheKey("https://x/v1/chat/completions", "POST", { "x-magpie-session": "s1", "x-magpie-caller-agent": "codex" }, raw, cfg),
+      null,
+    )
+    assert.equal(
+      _internal.injectPromptCacheKey(
+        "https://x/v1/chat/completions",
+        "POST",
+        { "x-magpie-session": "s1", "x-magpie-caller-agent": "hermes", "x-magpie-subagent": "sub-1" },
+        raw,
+        cfg,
+      ),
+      null,
+    )
+    assert.equal(
+      _internal.injectPromptCacheKey(
+        "https://x/v1/chat/completions",
+        "POST",
+        { "x-magpie-session": "s1", "x-magpie-caller-agent": "hermes" },
+        JSON.stringify({ model: "deepseek-blocked-1" }),
+        cfg,
+      ),
+      null,
+    )
+    const ok = _internal.injectPromptCacheKey(
+      "https://x/v1/chat/completions",
+      "POST",
+      { "x-magpie-session": "s1", "x-magpie-caller-agent": "hermes" },
+      raw,
+      cfg,
+    )
+    assert.equal(JSON.parse(ok).user, "s1")
+  })
+
+  it("T7: deterministically hashes session ids longer than maxLength", () => {
+    const longSid = "s".repeat(200)
+    const k1 = _internal.formatCacheKey(longSid, 64, 32)
+    const k2 = _internal.formatCacheKey(longSid, 64, 32)
+    assert.equal(k1, k2)
+    assert.match(k1, /^gwk_[0-9a-f]{32}$/)
+    assert.ok(k1.length <= 64)
+  })
+
+  it("T8 & T9: preserves stream/tools and fails open on invalid or non-object bodies", async () => {
+    const seen = []
+    const f = _internal.relayFetch(defaults, async (url, init) => {
+      seen.push({ url, init })
+      return new Response("ok", { status: 200 })
+    })
+    const streamBody = JSON.stringify({ model: "deepseek-v4.1-flash", stream: true, tools: [{ type: "function", function: { name: "t" } }] })
+    await f("https://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", "content-length": String(streamBody.length), "x-magpie-session": "gwk_stream" },
+      body: streamBody,
+    })
+    const sent = JSON.parse(seen[0].init.body)
+    assert.equal(sent.prompt_cache_key, "gwk_stream")
+    assert.equal(sent.stream, true)
+    assert.deepEqual(sent.tools, [{ type: "function", function: { name: "t" } }])
+    assert.equal(seen[0].init.headers.get("content-length"), null)
+
+    for (const bad of ["not-json", "[1,2,3]", '"str"', ""]) {
+      const idx = seen.length
+      await f("https://x/v1/chat/completions", {
+        method: "POST",
+        headers: { "x-magpie-session": "gwk_bad" },
+        body: bad,
+      })
+      assert.equal(seen[idx].init.body, bad)
+    }
+  })
+
+  it("T10: isolates 100 concurrent requests with distinct sessions", async () => {
+    const f = _internal.relayFetch(defaults, async (_url, init) => {
+      await new Promise((r) => setTimeout(r, Math.random() * 5))
+      return new Response(init.body, { status: 200 })
+    })
+    const results = await Promise.all(
+      Array.from({ length: 100 }, async (_, i) => {
+        const sid = `gwk_concurrent_${i}`
+        const res = await f("https://x/v1/chat/completions", {
+          method: "POST",
+          headers: { "x-magpie-session": sid },
+          body: JSON.stringify({ model: "deepseek-v4.1-flash", idx: i }),
+        })
+        return { sid, i, body: JSON.parse(await res.text()) }
+      }),
+    )
+    for (const r of results) {
+      assert.equal(r.body.idx, r.i)
+      assert.equal(r.body.prompt_cache_key, r.sid)
+    }
+  })
+
+  it("auth.loader attaches fetch by default and honours promptCacheKey: false / site overrides", async () => {
+    const s = store({ type: "api", key: RELAY_KEY, metadata: { baseURL: base } })
+    const hDefault = await NewapiPlugin(s)
+    const loaded = await hDefault.auth.loader(s.getAuth)
+    assert.equal(typeof loaded.fetch, "function")
+
+    const res = await loaded.fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${RELAY_KEY}`,
+        "content-type": "application/json",
+        "x-magpie-session": "gwk_e2e_mock",
+      },
+      body: JSON.stringify({ model: "deepseek-chat", messages: [{ role: "user", content: "hello" }] }),
+    })
+    assert.equal(res.status, 200)
+    const payload = await res.json()
+    assert.equal(payload.received.prompt_cache_key, "gwk_e2e_mock")
+
+    const hOff = await NewapiPlugin(s, { promptCacheKey: false })
+    const loadedOff = await hOff.auth.loader(s.getAuth)
+    assert.equal(loadedOff.fetch, undefined)
+
+    const hSiteOverride = await NewapiSite1(s, {
+      promptCacheKey: false,
+      sites: [{ id: "site-on", name: "Site On", url: base, promptCacheKey: true }],
+    })
+    const loadedSite = await hSiteOverride.auth.loader(s.getAuth)
+    assert.equal(typeof loadedSite.fetch, "function")
+  })
+})

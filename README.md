@@ -149,6 +149,22 @@ magpie plugin options magpie-newapi off      # 清掉，回到单条记录
 
 **models.dev 只用于补全元数据**：上下文/输出长度、是否推理、推理档位、思考字段（`interleaved`）。每天最多取一次，缓存在本地；取不到就按名字判断，不影响模型可用性。协议不依赖 models.dev。
 
+## 会话缓存键（`prompt_cache_key`）
+
+magpie 的 `extraBody` 对插件账号不生效。本插件在 OpenAI 兼容请求（`POST /v1/chat/completions`、`/v1/responses`）发出前，会把 magpie 传入的 `X-Magpie-Session` 自动写入请求体的 `prompt_cache_key`（客户端已自带时不覆盖，超过 64 字符时按 `gwk_<sha256[:32]>` 确定性哈希降级），以便 New API / One API 按会话做通道亲和与提示词缓存命中。
+
+默认开启，可通过插件选项调整或关闭：
+
+```bash
+# 关闭
+magpie plugin options github:scutken/magpie-newapi '{"promptCacheKey":false}'
+
+# 自定义（可选字段：enabled/field/overwrite/maxLength/hashLength/agents/models/denyModels/skipSubagents）
+magpie plugin options github:scutken/magpie-newapi '{"promptCacheKey":{"agents":["hermes"],"denyModels":["foo/*"]}}'
+```
+
+多站点模式下也可以在 `sites[i].promptCacheKey` 中按站点覆盖。
+
 ## 凭据存在哪
 
 - Key、访问令牌、密码都只存在 magpie 的 `plugin-auth.json`（权限 600），和 magpie 自己保存登录信息的方式一致。

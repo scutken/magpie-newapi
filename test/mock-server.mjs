@@ -130,6 +130,20 @@ export function makeServer(overrides = {}) {
       return send(200, { success: true, data: { key: DISCOVERED_KEY } })
     }
 
+    if ((url.pathname === "/v1/chat/completions" || url.pathname === "/v1/responses" || url.pathname === "/v1/messages") && req.method === "POST") {
+      let raw = ""
+      req.on("data", (c) => (raw += c))
+      req.on("end", () => {
+        let parsed = null
+        try {
+          parsed = JSON.parse(raw)
+        } catch {}
+        state.lastRelay = { path: url.pathname, headers: req.headers, raw, body: parsed }
+        send(200, { id: "resp_test", received: parsed })
+      })
+      return
+    }
+
     send(404, { success: false, message: "not found" })
   })
   return { server, state }

@@ -36,7 +36,7 @@
 // Every function this module exports is called as a plugin by magpie, so only
 // the plugins (and the test-only _internal) are exported.
 
-import { createPublicKey, constants as cryptoConstants, publicEncrypt } from "node:crypto"
+import { createHash, createPublicKey, constants as cryptoConstants, publicEncrypt } from "node:crypto"
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
@@ -521,9 +521,149 @@ function sitesOf(options, tell) {
     // combination"), either an allow list or a deny list
     const models = stringList(s.models)
     const exclude = stringList(s.exclude ?? s.excludeModels)
-    out.push({ id, name, base, models, exclude })
+    out.push({ id, name, base, models, exclude, promptCacheKey: s.promptCacheKey })
   }
   return out
+}
+
+// =============================================================================
+// prompt_cache_key injection for OpenAI-compatible relay requests
+// =============================================================================
+
+const CACHE_KEY_DEFAULTS = {
+  enabled: true,
+  field: "prompt_cache_key",
+  overwrite: false,
+  maxLength: 64,
+  hashLength: 32,
+  agents: ["*"],
+  models: ["*"],
+  denyModels: [],
+  skipSubagents: false,
+}
+
+function globList(v, fallback) {
+  if (v === undefined || v === null) return fallback
+  const arr = Array.isArray(v) ? v : [v]
+  const out = arr.filter((x) => typeof x === "string" && x.trim()).map((x) => x.trim())
+  return out.length ? out : fallback
+}
+
+function globHit(pat, value) {
+  if (pat === "*" || pat === value) return true
+  if (pat.endsWith("*")) return value.startsWith(pat.slice(0, -1))
+  return false
+}
+
+function parseCacheKeyOption(raw) {
+  if (raw === false) return { enabled: false }
+  if (raw === true) return { enabled: true }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {}
+  const out = {}
+  if (typeof raw.enabled === "boolean") out.enabled = raw.enabled
+  if (typeof raw.field === "string" && raw.field.trim()) out.field = raw.field.trim()
+  if (typeof raw.overwrite === "boolean") out.overwrite = raw.overwrite
+  if (Number.isInteger(raw.maxLength) && raw.maxLength > 0) out.maxLength = raw.maxLength
+  if (Number.isInteger(raw.hashLength) && raw.hashLength > 0) out.hashLength = raw.hashLength
+  if (raw.agents !== undefined) out.agents = globList(raw.agents, CACHE_KEY_DEFAULTS.agents)
+  if (raw.models !== undefined) out.models = globList(raw.models, CACHE_KEY_DEFAULTS.models)
+  if (raw.denyModels !== undefined) out.denyModels = globList(raw.denyModels, [])
+  if (typeof raw.skipSubagents === "boolean") out.skipSubagents = raw.skipSubagents
+  return out
+}
+
+// cacheKeyConfigOf merges defaults, plugin-level options.promptCacheKey, and
+// optional per-site promptCacheKey overrides.
+function cacheKeyConfigOf(options, site) {
+  return {
+    ...CACHE_KEY_DEFAULTS,
+    ...parseCacheKeyOption(options?.promptCacheKey),
+    ...parseCacheKeyOption(site?.promptCacheKey),
+  }
+}
+
+function formatCacheKey(sid, maxLength = 64, hashLength = 32) {
+  if (sid.length <= maxLength) return sid
+  const len = Math.max(8, Math.min(64, Number.isInteger(hashLength) ? hashLength : 32))
+  const hashed = "gwk_" + createHash("sha256").update(sid).digest("hex").slice(0, len)
+  return hashed.length <= maxLength ? hashed : hashed.slice(0, maxLength)
+}
+
+function decodeHeader(v) {
+  if (typeof v !== "string" || !v) return ""
+  try {
+    return decodeURIComponent(v)
+  } catch {
+    return v
+  }
+}
+
+function isOpenAICacheKeyEndpoint(url) {
+  try {
+    const pathname = new URL(url).pathname.replace(/\/+$/, "")
+    return pathname.endsWith("/chat/completions") || pathname.endsWith("/responses")
+  } catch {
+    return false
+  }
+}
+
+// injectPromptCacheKey inspects one outgoing relay request and returns the
+// rewritten JSON string when a session cache key should be injected, or null
+// to leave the request untouched. Never throws; fails open.
+function injectPromptCacheKey(url, method, headers, body, cfg) {
+  if (!cfg?.enabled) return null
+  if (String(method ?? "POST").toUpperCase() !== "POST") return null
+  if (!isOpenAICacheKeyEndpoint(url)) return null
+
+  const h = headers instanceof Headers ? headers : new Headers(headers)
+  const sid = (h.get("x-magpie-session") ?? "").trim()
+  if (!sid) return null
+
+  if (cfg.skipSubagents && (h.get("x-magpie-subagent") ?? "").trim()) return null
+
+  const agent = decodeHeader(h.get("x-magpie-caller-agent")).trim()
+  if (!cfg.agents.some((p) => globHit(p, agent))) return null
+
+  let text
+  if (typeof body === "string") text = body
+  else if (body instanceof Uint8Array) text = new TextDecoder("utf-8", { fatal: true }).decode(body)
+  else return null
+  if (!text) return null
+
+  const parsed = JSON.parse(text)
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+
+  const model = typeof parsed.model === "string" ? parsed.model : ""
+  if (cfg.denyModels.some((p) => globHit(p, model))) return null
+  if (!cfg.models.some((p) => globHit(p, model))) return null
+
+  const field = cfg.field || "prompt_cache_key"
+  if (parsed[field] && !cfg.overwrite) return null
+
+  parsed[field] = formatCacheKey(sid, cfg.maxLength, cfg.hashLength)
+  return JSON.stringify(parsed)
+}
+
+// relayFetch wraps fetch for New API relay calls, injecting prompt_cache_key
+// from magpie's X-Magpie-Session header on /chat/completions and /responses.
+// Any parse or runtime fault fails open and forwards the original request.
+function relayFetch(cfg, transport) {
+  return async function newapiFetch(input, init) {
+    const send = transport ?? globalThis.fetch
+    let nextInit = init
+    try {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input?.url ?? ""
+      const method = init?.method ?? (input instanceof Request ? input.method : "GET")
+      const headers = init?.headers ?? (input instanceof Request ? input.headers : undefined)
+      const rewritten = injectPromptCacheKey(url, method, headers, init?.body, cfg)
+      if (rewritten !== null) {
+        const nextHeaders = new Headers(headers)
+        nextHeaders.delete("content-length")
+        nextInit = { ...init, headers: nextHeaders, body: rewritten }
+      }
+    } catch {}
+    return send(input, nextInit)
+  }
 }
 
 // =============================================================================
@@ -558,8 +698,9 @@ function placeholderModel(base) {
   return { id: PLACEHOLDER, name: PLACEHOLDER, api: { npm: CHAT, url: base ? base + "/v1" : "https://example.com/v1" } }
 }
 
-function hooks(client, id, site) {
+function hooks(client, id, site, cacheKeyCfg) {
   const baseOf = (auth) => site?.base ?? root(auth?.metadata?.baseURL)
+  const fetchWithCacheKey = cacheKeyCfg?.enabled ? relayFetch(cacheKeyCfg) : undefined
 
   return {
     // The name the provider row shows. Without this magpie falls back to the
@@ -590,8 +731,13 @@ function hooks(client, id, site) {
         if (!base) return {}
         await named(client, id, auth, base)
         // Bearer for chat / responses, x-api-key for messages: New API's relay
-        // accepts either
-        return { baseURL: base + "/v1", apiKey: auth.key }
+        // accepts either. When promptCacheKey is enabled, wrap fetch to inject
+        // magpie's X-Magpie-Session into the request body for channel affinity.
+        return {
+          baseURL: base + "/v1",
+          apiKey: auth.key,
+          ...(fetchWithCacheKey ? { fetch: fetchWithCacheKey } : {}),
+        }
       },
       // One sign-in collects, in this order: base URL, API key, optional
       // system access token (balance only), optional user id.
@@ -719,17 +865,17 @@ function offered(sites, i) {
   return sites[i] ?? sites[0] ?? null
 }
 
-function providerFor(client, sites, i) {
+function providerFor(client, sites, i, options) {
   const site = offered(sites, i)
-  return hooks(client, site?.id ?? ID, site)
+  return hooks(client, site?.id ?? ID, site, cacheKeyConfigOf(options, site))
 }
 
 export async function NewapiPlugin({ client } = {}, options) {
-  return providerFor(client, sitesOf(options, false), 0)
+  return providerFor(client, sitesOf(options, false), 0, options)
 }
 
 const slot = (i) => async ({ client } = {}, options) => {
-  return providerFor(client, sitesOf(options, i === 0), i)
+  return providerFor(client, sitesOf(options, i === 0), i, options)
 }
 
 export const NewapiSite1 = slot(0)
@@ -755,4 +901,8 @@ export const _internal = {
   balanceTokenOf,
   sitesOf,
   modelAllowed,
+  cacheKeyConfigOf,
+  formatCacheKey,
+  injectPromptCacheKey,
+  relayFetch,
 }
