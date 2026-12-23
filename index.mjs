@@ -36,7 +36,7 @@
 // Every function this module exports is called as a plugin by magpie, so only
 // the plugins (and the test-only _internal) are exported.
 
-import { createHash, createPublicKey, constants as cryptoConstants, publicEncrypt } from "node:crypto"
+import { createHash } from "node:crypto"
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
@@ -107,15 +107,6 @@ async function named(client, id, auth, base) {
   if (!name || auth.accountId === name || typeof client?.auth?.set !== "function") return
   try {
     await client.auth.set({ path: { id }, body: { ...auth, accountId: name } })
-  } catch {}
-}
-
-// saveAuth writes the account back whole (client.auth.set replaces it), so the
-// secret and metadata are always carried over.
-async function saveAuth(client, id, auth) {
-  if (typeof client?.auth?.set !== "function") return
-  try {
-    await client.auth.set({ path: { id }, body: auth })
   } catch {}
 }
 
@@ -371,30 +362,28 @@ function savedUserId(auth) {
 
 // usageOf builds magpie's usage from the site's own replies.
 async function usageOf(client, id, auth, base) {
-  const status = (await httpJson(base, "/api/status", { markSignIn: false }))?.data ?? {}
+  // the optional access token (metadata.balanceToken) reads the dashboard; the
+  // relay key (auth.key) only serves models and cannot read the console API
+  const token = balanceTokenOf(auth)
+  const userId = savedUserId(auth)
+  const [statusRes, selfRes, subRes, plansRes] = await Promise.all([
+    httpJson(base, "/api/status", { markSignIn: false }),
+    httpJson(base, "/api/user/self", { token, userId }),
+    httpJson(base, "/api/subscription/self", { token, userId }).catch(() => null),
+    httpJson(base, "/api/subscription/plans", { token, userId }).catch(() => null),
+  ])
+  const status = statusRes?.data ?? {}
   const perUnit = num(status.quota_per_unit) > 0 ? status.quota_per_unit : 500000
   const rawSymbol = typeof status.custom_currency_symbol === "string" ? status.custom_currency_symbol : ""
   // "¤" is New API's generic placeholder; a plain "$" reads better than it
   const symbol = rawSymbol && rawSymbol !== "¤" ? rawSymbol : "$"
   const money = (units) => symbol + (Math.round((units / perUnit) * 100) / 100).toFixed(2)
 
-  // the optional access token (metadata.balanceToken) reads the dashboard; the
-  // relay key (auth.key) only serves models and cannot read the console API
-  const token = balanceTokenOf(auth)
-  const userId = savedUserId(auth)
-  const self = (await httpJson(base, "/api/user/self", { token, userId }))?.data ?? {}
-  let active = []
-  let all = []
-  try {
-    const s = (await httpJson(base, "/api/subscription/self", { token, userId }))?.data ?? {}
-    if (Array.isArray(s.subscriptions)) active = s.subscriptions
-    if (Array.isArray(s.all_subscriptions)) all = s.all_subscriptions
-  } catch {}
-  let plans = []
-  try {
-    const p = (await httpJson(base, "/api/subscription/plans", { token, userId }))?.data
-    if (Array.isArray(p)) plans = p
-  } catch {}
+  const self = selfRes?.data ?? {}
+  const s = subRes?.data ?? {}
+  const active = Array.isArray(s.subscriptions) ? s.subscriptions : []
+  const all = Array.isArray(s.all_subscriptions) ? s.all_subscriptions : []
+  const plans = Array.isArray(plansRes?.data) ? plansRes.data : []
 
   const planTitle = {}
   for (const p of plans) if (p && p.id !== undefined) planTitle[p.id] = p.title || p.subtitle || ""
@@ -530,6 +519,23 @@ function sitesOf(options, tell) {
 // prompt_cache_key injection for OpenAI-compatible relay requests
 // =============================================================================
 
+const CACHE_KEY_RESERVED = new Set([
+  "model",
+  "stream",
+  "messages",
+  "input",
+  "contents",
+  "system",
+  "systemInstruction",
+  "system_instruction",
+  "instructions",
+  "tools",
+  "tool_choice",
+  "function_call",
+  "functions",
+  "toolConfig",
+])
+
 const CACHE_KEY_DEFAULTS = {
   enabled: true,
   field: "prompt_cache_key",
@@ -540,6 +546,7 @@ const CACHE_KEY_DEFAULTS = {
   models: ["*"],
   denyModels: [],
   skipSubagents: false,
+  subagentMode: "inherit",
 }
 
 function globList(v, fallback) {
@@ -549,26 +556,30 @@ function globList(v, fallback) {
   return out.length ? out : fallback
 }
 
-function globHit(pat, value) {
-  if (pat === "*" || pat === value) return true
-  if (pat.endsWith("*")) return value.startsWith(pat.slice(0, -1))
-  return false
-}
-
 function parseCacheKeyOption(raw) {
   if (raw === false) return { enabled: false }
   if (raw === true) return { enabled: true }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {}
   const out = {}
   if (typeof raw.enabled === "boolean") out.enabled = raw.enabled
-  if (typeof raw.field === "string" && raw.field.trim()) out.field = raw.field.trim()
+  if (typeof raw.field === "string") {
+    const f = raw.field.trim()
+    if (f && !CACHE_KEY_RESERVED.has(f)) out.field = f
+  }
   if (typeof raw.overwrite === "boolean") out.overwrite = raw.overwrite
   if (Number.isInteger(raw.maxLength) && raw.maxLength > 0) out.maxLength = raw.maxLength
   if (Number.isInteger(raw.hashLength) && raw.hashLength > 0) out.hashLength = raw.hashLength
   if (raw.agents !== undefined) out.agents = globList(raw.agents, CACHE_KEY_DEFAULTS.agents)
   if (raw.models !== undefined) out.models = globList(raw.models, CACHE_KEY_DEFAULTS.models)
   if (raw.denyModels !== undefined) out.denyModels = globList(raw.denyModels, [])
-  if (typeof raw.skipSubagents === "boolean") out.skipSubagents = raw.skipSubagents
+  if (typeof raw.skipSubagents === "boolean") {
+    out.skipSubagents = raw.skipSubagents
+    if (raw.subagentMode === undefined) out.subagentMode = raw.skipSubagents ? "skip" : "inherit"
+  }
+  if (raw.subagentMode === "inherit" || raw.subagentMode === "separate" || raw.subagentMode === "skip") {
+    out.subagentMode = raw.subagentMode
+    out.skipSubagents = raw.subagentMode === "skip"
+  }
   return out
 }
 
@@ -611,37 +622,44 @@ function isOpenAICacheKeyEndpoint(url) {
 // rewritten JSON string when a session cache key should be injected, or null
 // to leave the request untouched. Never throws; fails open.
 function injectPromptCacheKey(url, method, headers, body, cfg) {
-  if (!cfg?.enabled) return null
-  if (String(method ?? "POST").toUpperCase() !== "POST") return null
-  if (!isOpenAICacheKeyEndpoint(url)) return null
+  try {
+    if (!cfg?.enabled) return null
+    if (String(method ?? "POST").toUpperCase() !== "POST") return null
+    if (!isOpenAICacheKeyEndpoint(url)) return null
 
-  const h = headers instanceof Headers ? headers : new Headers(headers)
-  const sid = (h.get("x-magpie-session") ?? "").trim()
-  if (!sid) return null
+    const h = headers instanceof Headers ? headers : new Headers(headers)
+    const sid = (h.get("x-magpie-session") ?? "").trim()
+    if (!sid) return null
 
-  if (cfg.skipSubagents && (h.get("x-magpie-subagent") ?? "").trim()) return null
+    const subagent = (h.get("x-magpie-subagent") ?? "").trim()
+    const subMode = cfg.subagentMode ?? (cfg.skipSubagents ? "skip" : "inherit")
+    if (subagent && subMode === "skip") return null
 
-  const agent = decodeHeader(h.get("x-magpie-caller-agent")).trim()
-  if (!cfg.agents.some((p) => globHit(p, agent))) return null
+    const agent = decodeHeader(h.get("x-magpie-caller-agent")).trim()
+    if (!modelAllowed(agent, cfg.agents, [])) return null
 
-  let text
-  if (typeof body === "string") text = body
-  else if (body instanceof Uint8Array) text = new TextDecoder("utf-8", { fatal: true }).decode(body)
-  else return null
-  if (!text) return null
+    let text
+    if (typeof body === "string") text = body
+    else if (body instanceof Uint8Array) text = new TextDecoder("utf-8", { fatal: true }).decode(body)
+    else return null
+    if (!text) return null
 
-  const parsed = JSON.parse(text)
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
+    const parsed = JSON.parse(text)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null
 
-  const model = typeof parsed.model === "string" ? parsed.model : ""
-  if (cfg.denyModels.some((p) => globHit(p, model))) return null
-  if (!cfg.models.some((p) => globHit(p, model))) return null
+    const model = typeof parsed.model === "string" ? parsed.model : ""
+    if (!modelAllowed(model, cfg.models, cfg.denyModels)) return null
 
-  const field = cfg.field || "prompt_cache_key"
-  if (parsed[field] && !cfg.overwrite) return null
+    const rawField = typeof cfg.field === "string" ? cfg.field.trim() : ""
+    const field = rawField && !CACHE_KEY_RESERVED.has(rawField) ? rawField : "prompt_cache_key"
+    if (parsed[field] && !cfg.overwrite) return null
 
-  parsed[field] = formatCacheKey(sid, cfg.maxLength, cfg.hashLength)
-  return JSON.stringify(parsed)
+    const effectiveSid = subagent && subMode === "separate" ? `${sid}:${subagent}` : sid
+    parsed[field] = formatCacheKey(effectiveSid, cfg.maxLength, cfg.hashLength)
+    return JSON.stringify(parsed)
+  } catch {
+    return null
+  }
 }
 
 // relayFetch wraps fetch for New API relay calls, injecting prompt_cache_key
@@ -669,13 +687,6 @@ function relayFetch(cfg, transport) {
 // =============================================================================
 // the plugin
 // =============================================================================
-
-const NAME_PROMPT = {
-  type: "text",
-  key: "name",
-  message: "Instance name (optional; empty uses the site's host and the key's end)",
-  placeholder: "",
-}
 
 const REGION_PROMPT = (site) =>
   site?.base
@@ -719,7 +730,7 @@ function hooks(client, id, site, cacheKeyCfg) {
         ...was,
         name: site?.name ?? "New API",
         npm: was.npm || CHAT,
-        models: Object.keys(kept).length ? kept : { [PLACEHOLDER]: placeholderModel(baseOf) },
+        models: Object.keys(kept).length ? kept : { [PLACEHOLDER]: placeholderModel(site?.base) },
       }
     },
     auth: {

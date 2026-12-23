@@ -33,8 +33,8 @@ Then toggle the plugin off and on in the app.
 ## Install
 
 ```bash
-magpie plugin add @jingyi0605/magpie-newapi        # from npm
-magpie plugin add github:jingyi0605/magpie-newapi  # from GitHub
+magpie plugin add @scutken/magpie-newapi        # from npm
+magpie plugin add github:scutken/magpie-newapi  # from GitHub
 magpie plugin add ~/Code/magpie-newapi             # from a folder (loaded in place)
 ```
 
@@ -113,6 +113,22 @@ The **plugin** picks the endpoint (magpie uses the `api.npm` / `api.url` each mo
 Models that only list non-chat endpoints (`embeddings`, `image-generation`, …) are dropped.
 
 [models.dev](https://models.dev) is used **only** for metadata (context/output limits, reasoning flag, effort levels, interleaved); cached daily, never blocks the list, and does not decide protocols.
+
+## Session cache key (`prompt_cache_key`)
+
+magpie's `extraBody` does not apply to plugin accounts. Before sending OpenAI-compatible relay requests (`POST /v1/chat/completions`, `/v1/responses`), this plugin injects magpie's `X-Magpie-Session` header into the request body as `prompt_cache_key` (without overwriting a client-supplied key, and deterministically hashing values over 64 chars to `gwk_<sha256[:32]>`) so New API / One API can keep channel affinity and prompt cache hits per session.
+
+Enabled by default; customize or disable via plugin options:
+
+```bash
+# Disable
+magpie plugin options github:scutken/magpie-newapi '{"promptCacheKey":false}'
+
+# Customize (fields: enabled/field/overwrite/maxLength/hashLength/agents/models/denyModels/skipSubagents/subagentMode)
+magpie plugin options github:scutken/magpie-newapi '{"promptCacheKey":{"agents":["hermes"],"denyModels":["foo/*"]}}'
+```
+
+In multi-site mode, `sites[i].promptCacheKey` overrides the top-level setting per site.
 
 ## Where credentials live
 

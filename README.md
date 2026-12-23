@@ -34,10 +34,10 @@ EOF
 
 ```bash
 # 从 npm（发布后）
-magpie plugin add @jingyi0605/magpie-newapi
+magpie plugin add @scutken/magpie-newapi
 
 # 从 GitHub
-magpie plugin add github:jingyi0605/magpie-newapi
+magpie plugin add github:scutken/magpie-newapi
 
 # 从本地文件夹（开发时，就地加载）
 magpie plugin add ~/Code/magpie-newapi
@@ -159,7 +159,7 @@ magpie 的 `extraBody` 对插件账号不生效。本插件在 OpenAI 兼容请�
 # 关闭
 magpie plugin options github:scutken/magpie-newapi '{"promptCacheKey":false}'
 
-# 自定义（可选字段：enabled/field/overwrite/maxLength/hashLength/agents/models/denyModels/skipSubagents）
+# 自定义（可选字段：enabled/field/overwrite/maxLength/hashLength/agents/models/denyModels/skipSubagents/subagentMode）
 magpie plugin options github:scutken/magpie-newapi '{"promptCacheKey":{"agents":["hermes"],"denyModels":["foo/*"]}}'
 ```
 

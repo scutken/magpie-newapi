@@ -1,6 +1,6 @@
 {
-  "name": "@jingyi0605/magpie-newapi",
-  "version": "0.2.0",
+  "name": "@scutken/magpie-newapi",
+  "version": "0.2.1",
   "description": "Magpie provider plugin for New API / One API relay sites: base URL + API key instances pooling one model family, with wallet balance and subscription usage",
   "type": "module",
   "main": "./index.mjs",
@@ -40,13 +40,13 @@
       "promptCacheKey": true
     }
   },
-  "author": "jingyi0605",
+  "author": "scutken",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jingyi0605/magpie-newapi.git"
+    "url": "git+https://github.com/scutken/magpie-newapi.git"
   },
-  "homepage": "https://github.com/jingyi0605/magpie-newapi#readme",
+  "homepage": "https://github.com/scutken/magpie-newapi#readme",
   "bugs": {
-    "url": "https://github.com/jingyi0605/magpie-newapi/issues"
+    "url": "https://github.com/scutken/magpie-newapi/issues"
   }
 }

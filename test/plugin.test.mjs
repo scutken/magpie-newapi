@@ -254,8 +254,9 @@ describe("provider name and config", () => {
     await h.config(cfg)
     assert.equal(cfg.provider.newapi.name, "New API")
     assert.equal(cfg.provider.newapi.npm, "@ai-sdk/openai-compatible")
-    // community check: a config carries a non-empty models map
+    // community check: a config carries a non-empty models map with a valid placeholder URL
     assert.ok(Object.keys(cfg.provider.newapi.models).length)
+    assert.equal(cfg.provider.newapi.models["newapi-placeholder"].api.url, "https://example.com/v1")
   })
 
   it("a site's name names its provider row", async () => {
@@ -263,6 +264,7 @@ describe("provider name and config", () => {
     const cfg = {}
     await h.config(cfg)
     assert.equal(cfg.provider["claude-pool"].name, "Claude Pool")
+    assert.equal(cfg.provider["claude-pool"].models["newapi-placeholder"].api.url, `${base}/v1`)
   })
 
   it("keeps a real model already listed and drops the placeholder", async () => {
@@ -500,5 +502,39 @@ describe("prompt_cache_key injection", () => {
     })
     const loadedSite = await hSiteOverride.auth.loader(s.getAuth)
     assert.equal(typeof loadedSite.fetch, "function")
+  })
+
+  it("rejects reserved fields, supports regex model filters, subagentMode, and never throws directly", () => {
+    const reservedCfg = _internal.cacheKeyConfigOf({ promptCacheKey: { field: "messages" } })
+    assert.equal(reservedCfg.field, "prompt_cache_key")
+
+    // direct call with malformed JSON fails open without throwing
+    assert.equal(
+      _internal.injectPromptCacheKey("https://x/v1/chat/completions", "POST", { "x-magpie-session": "s1" }, "{bad json", defaults),
+      null,
+    )
+
+    // regex model filter + subagentMode: "separate"
+    const sepCfg = _internal.cacheKeyConfigOf({
+      promptCacheKey: { models: ["/^deepseek-/"], denyModels: ["/preview/"], subagentMode: "separate" },
+    })
+    assert.equal(
+      _internal.injectPromptCacheKey(
+        "https://x/v1/chat/completions",
+        "POST",
+        { "x-magpie-session": "gwk_root", "x-magpie-subagent": "sub_1" },
+        JSON.stringify({ model: "deepseek-preview" }),
+        sepCfg,
+      ),
+      null,
+    )
+    const sepOut = _internal.injectPromptCacheKey(
+      "https://x/v1/chat/completions",
+      "POST",
+      { "x-magpie-session": "gwk_root", "x-magpie-subagent": "sub_1" },
+      JSON.stringify({ model: "deepseek-v4.1-flash" }),
+      sepCfg,
+    )
+    assert.equal(JSON.parse(sepOut).prompt_cache_key, "gwk_root:sub_1")
   })
 })
